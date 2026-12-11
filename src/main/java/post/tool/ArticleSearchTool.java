@@ -114,11 +114,14 @@ public class ArticleSearchTool {
         if (keywords.isBlank()) {
             keywords = query;
         }
-        return searchArticleChunks(postId, version, searchPlan.semanticQuery(), keywords);
+        return retrieveChunks(postId, version, searchPlan.semanticQuery(), keywords);
     }
 
+    /**
+     * 使用调用方已经生成的语义查询和 BM25 关键词执行混合检索，不再调用模型规划查询。
+     */
     @SuppressWarnings({"rawtypes", "null"})
-    private List<String> searchArticleChunks(
+    public List<String> retrieveChunks(
             Long postId,
             Integer version,
             String semanticQuery,

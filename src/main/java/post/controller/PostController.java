@@ -6,11 +6,12 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RequestMethod;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 
 
-import reactor.core.publisher.Flux;
 
 import post.controller.dto.InsertResponse;
 import post.controller.dto.SelectResponse;
@@ -58,8 +59,9 @@ public class PostController {
         return postService.selectPost(postId);
     }
 
-    @GetMapping(path = "/chat",produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    public Flux<String> chat(
+    @RequestMapping(path = "/chat", method = {RequestMethod.POST, RequestMethod.GET},
+            produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    public SseEmitter chat(
             @RequestParam("userId") Long userId,
             @RequestParam("conversationId") Long conversationId,
             @RequestParam("question") String question,

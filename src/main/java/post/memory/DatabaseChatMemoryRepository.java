@@ -1,17 +1,14 @@
 package post.memory;
 
-import java.sql.PreparedStatement;
-import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.jdbc.support.GeneratedKeyHolder;
-import org.springframework.jdbc.support.KeyHolder;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.Assert;
 
+import common.id.EventIdGenerator;
 import post.model.Message;
 
 /**
@@ -24,9 +21,12 @@ import post.model.Message;
 public class DatabaseChatMemoryRepository {
 
     private final JdbcTemplate jdbcTemplate;
+    private final EventIdGenerator eventIdGenerator;
 
-    public DatabaseChatMemoryRepository(JdbcTemplate jdbcTemplate) {
+    public DatabaseChatMemoryRepository(JdbcTemplate jdbcTemplate,
+                                        EventIdGenerator eventIdGenerator) {
         this.jdbcTemplate = jdbcTemplate;
+        this.eventIdGenerator = eventIdGenerator;
     }
 
     public List<String> findConversationIds() {
@@ -103,7 +103,7 @@ public class DatabaseChatMemoryRepository {
     }
 
     /**
-     * 追加消息并返回数据库生成的消息 ID。
+     * 追加消息并返回消息 ID。ID 由 EventIdGenerator 生成，调用方也可预先指定。
      */
     @Transactional
     public List<StoredMessage> append(String conversationId, List<Message> messages) {
@@ -114,33 +114,21 @@ public class DatabaseChatMemoryRepository {
         int defaultVersion = findChatPostVersion(chatId);
         List<StoredMessage> storedMessages = new ArrayList<>(messages.size());
         for (Message message : messages) {
-            KeyHolder keyHolder = new GeneratedKeyHolder();
-            this.jdbcTemplate.update(connection -> {
-                PreparedStatement statement = connection.prepareStatement(
-                        """
-                        insert into `message` (conversation_id, version, role, content)
-                        values (?, ?, ?, ?)
-                        """,
-                        Statement.RETURN_GENERATED_KEYS
-                );
-                statement.setLong(1, chatId);
-                statement.setInt(
-                        2,
-                        message.getVersion() == null ? defaultVersion : message.getVersion()
-                );
-                statement.setString(3, message.getRole());
-                statement.setString(
-                        4,
-                        message.getContent() == null ? "" : message.getContent()
-                );
-                return statement;
-            }, keyHolder);
-
-            Number generatedId = keyHolder.getKey();
-            if (generatedId == null) {
-                throw new IllegalStateException("database did not return a generated message id");
-            }
-            storedMessages.add(new StoredMessage(generatedId.longValue(), message));
+            long messageId = message.getId() == null
+                    ? eventIdGenerator.nextId() : message.getId();
+            this.jdbcTemplate.update(
+                    """
+                    insert into `message` (id, conversation_id, version, role, content)
+                    values (?, ?, ?, ?, ?)
+                    """,
+                    messageId,
+                    chatId,
+                    message.getVersion() == null ? defaultVersion : message.getVersion(),
+                    message.getRole(),
+                    message.getContent() == null ? "" : message.getContent()
+            );
+            message.setId(messageId);
+            storedMessages.add(new StoredMessage(messageId, message));
         }
         return List.copyOf(storedMessages);
     }

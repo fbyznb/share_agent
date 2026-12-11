@@ -16,8 +16,6 @@ import org.springframework.ai.vectorstore.SearchRequest;
 import org.springframework.ai.vectorstore.VectorStore;
 import org.springframework.ai.vectorstore.filter.FilterExpressionBuilder;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.jdbc.support.GeneratedKeyHolder;
-import org.springframework.jdbc.support.KeyHolder;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -25,12 +23,11 @@ import org.springframework.util.Assert;
 import post.memory.SummarizingWindowChatMemory;
 import post.model.Message;
 
-import java.sql.PreparedStatement;
-import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 @Component
 @RocketMQMessageListener(
@@ -51,6 +48,7 @@ public class GetLongMemory implements RocketMQListener<MemoryUpdateMessage> {
     private static final double LLM_DECISION_THRESHOLD = 0.75D;
     private static final String MEMORY_STATUS_ACTIVE = "ACTIVE";
     private static final String MEMORY_STATUS_DELETE = "DELETE";
+    private static final int EVENT_LOCK_STRIPES = 64;
     private static final String MEMORY_MERGE_DECIDER_SYSTEM_PROMPT = """
             你是长期记忆去重与合并决策器。
 
@@ -82,6 +80,7 @@ public class GetLongMemory implements RocketMQListener<MemoryUpdateMessage> {
     private final JdbcTemplate jdbcTemplate;
     private final TransactionTemplate transactionTemplate;
     private final SummarizingWindowChatMemory chatMemory;
+    private final Object[] eventLocks = new Object[EVENT_LOCK_STRIPES];
 
     private static final String MEMORY_CANDIDATE_EXTRACTOR_SYSTEM_PROMPT = """
             你是知识社区 Agent 的长期记忆候选抽取器。
@@ -922,6 +921,9 @@ public class GetLongMemory implements RocketMQListener<MemoryUpdateMessage> {
         this.jdbcTemplate = jdbcTemplate;
         this.transactionTemplate = new TransactionTemplate(transactionManager);
         this.chatMemory = chatMemory;
+        for (int i = 0; i < this.eventLocks.length; i++) {
+            this.eventLocks[i] = new Object();
+        }
     }
 
     @Override
@@ -931,6 +933,32 @@ public class GetLongMemory implements RocketMQListener<MemoryUpdateMessage> {
         Assert.hasText(memoryUpdate.question(), "用户当前消息不能为空");
         Assert.notNull(memoryUpdate.answer(), "助手回答不能为空");
 
+        if (memoryUpdate.assistantMessageId() != null) {
+            Assert.isTrue(memoryUpdate.assistantMessageId() > 0, "助手消息 ID 必须大于零");
+            Assert.notNull(memoryUpdate.eventId(), "事件 ID 不能为空");
+            Assert.isTrue(memoryUpdate.eventId() > 0, "事件 ID 必须大于零");
+            Assert.notNull(memoryUpdate.userMessageId(), "用户消息 ID 不能为空");
+            Assert.isTrue(memoryUpdate.userMessageId() > 0, "用户消息 ID 必须大于零");
+
+            int index = (memoryUpdate.assistantMessageId().hashCode() & Integer.MAX_VALUE)
+                    % eventLocks.length;
+            synchronized (eventLocks[index]) {
+                // 先完成长期记忆与滚动摘要的计算，再在一个数据库事务中落库。
+                List<LongMemoryOp> ops = computeLongMemoryWrites(longMemoryMessages(memoryUpdate));
+                SummarizingWindowChatMemory.PendingSummary pendingSummary =
+                        chatMemory.computeSummary(String.valueOf(memoryUpdate.conversationId()));
+                transactionTemplate.executeWithoutResult(status -> {
+                    if (pendingSummary != null) {
+                        chatMemory.applySummary(String.valueOf(memoryUpdate.conversationId()),
+                                pendingSummary.summary(), pendingSummary.lastMessageId());
+                    }
+                });
+                writeLongMemoryVectors(ops);
+            }
+            return;
+        }
+
+        // 旧队列事件尚未保存本轮消息，保留原有的追加行为。
         Message userMessage = new Message(
                 memoryUpdate.conversationId(), memoryUpdate.version(), "user", memoryUpdate.question()
         );
@@ -944,14 +972,28 @@ public class GetLongMemory implements RocketMQListener<MemoryUpdateMessage> {
         updateLongMemory(longMemoryMessages);
 
         // 长期记忆处理成功后再追加本轮对话，避免抽取失败重试时重复保存对话。
-        // 消息追加与滚动摘要共用事务，摘要失败时一并回滚。
         transactionTemplate.executeWithoutResult(status -> chatMemory.add(
                 String.valueOf(memoryUpdate.conversationId()),
                 List.of(userMessage, assistantMessage)
         ));
     }
 
+    private List<Message> longMemoryMessages(MemoryUpdateMessage memoryUpdate) {
+        Message userMessage = new Message(
+                memoryUpdate.conversationId(), memoryUpdate.version(), "user", memoryUpdate.question()
+        );
+        userMessage.setId(memoryUpdate.userMessageId());
+        List<Message> messages = new ArrayList<>(memoryUpdate.conversationMemory());
+        messages.add(userMessage);
+        return messages;
+    }
+
     private void updateLongMemory(List<Message> messages) {
+        List<LongMemoryOp> ops = computeLongMemoryWrites(messages);
+        writeLongMemoryVectors(ops);
+    }
+
+    private List<LongMemoryOp> computeLongMemoryWrites(List<Message> messages) {
         if (messages == null || messages.isEmpty()) {
             throw new IllegalArgumentException("长期记忆抽取消息不能为空");
         }
@@ -1023,7 +1065,8 @@ public class GetLongMemory implements RocketMQListener<MemoryUpdateMessage> {
         if (userId == null) {
             throw new IllegalStateException("会话未关联用户: " + currentMessage.getConversationId());
         }
-        //2、处理长期记忆候选
+
+        List<LongMemoryOp> ops = new ArrayList<>();
         FilterExpressionBuilder filterBuilder = new FilterExpressionBuilder();
         for (MemoryCandidate candidate : candidateResponse.candidates()) {
             if (candidate == null || candidate.memoryKey() == null
@@ -1031,53 +1074,6 @@ public class GetLongMemory implements RocketMQListener<MemoryUpdateMessage> {
                 logger.warn("忽略格式不完整的长期记忆候选，candidate={}", candidate);
                 continue;
             }
-            // language 对每个用户只保留一条，直接按用户和 memory_key 查询并更新，无需向量检索。
-            if ("language".equals(candidate.memoryKey())) {
-                List<Document> languageMemories = jdbcTemplate.query(
-                        """
-                        select id, content, version, source_message_id
-                        from long_memory
-                        where user_id = ? and memory_key = ? and status = ?
-                        order by id desc
-                        limit 1
-                        """,
-                        (resultSet, rowNum) -> {
-                            Long memoryId = resultSet.getLong("id");
-                            Integer version = resultSet.getInt("version");
-                            Long sourceMessageId = resultSet.getObject("source_message_id", Long.class);
-                            Map<String, Object> metadata = new HashMap<>();
-                            metadata.put("longMemoryId", memoryId);
-                            metadata.put("userId", userId);
-                            metadata.put("memoryKey", candidate.memoryKey());
-                            metadata.put("status", MEMORY_STATUS_ACTIVE);
-                            metadata.put("version", version);
-                            if (sourceMessageId != null) {
-                                metadata.put("sourceMessageId", sourceMessageId);
-                            }
-                            return new Document(
-                                    "long-memory-" + memoryId + "-v" + version,
-                                    resultSet.getString("content"),
-                                    metadata
-                            );
-                        },
-                        userId,
-                        candidate.memoryKey(),
-                        MEMORY_STATUS_ACTIVE
-                );
-                if (languageMemories.isEmpty()) {
-                    insertMemory(userId, candidate, candidate.content(), currentMessage.getId());
-                } else {
-                    updateMemory(
-                            userId,
-                            candidate,
-                            candidate.content(),
-                            languageMemories.get(0),
-                            currentMessage.getId()
-                    );
-                }
-                continue;
-            }
-
             List<Document> matches = vectorStore.similaritySearch(
                     SearchRequest.builder()
                             .query(candidate.content().toString())
@@ -1104,21 +1100,79 @@ public class GetLongMemory implements RocketMQListener<MemoryUpdateMessage> {
                     ? 0D
                     : topMatch.getScore();
             if (topMatch != null && score >= DIRECT_UPDATE_THRESHOLD) {
-                updateMemory(userId, candidate, candidate.content(), topMatch, currentMessage.getId());
+                addUpdateOp(ops, userId, candidate, candidate.content(),
+                        currentMessage.getId(), topMatch);
             } else if (topMatch != null && score >= LLM_DECISION_THRESHOLD) {
                 MemoryMergeDecision decision = decideMemoryMerge(candidate, topMatch, score);
                 if ("UPDATE".equalsIgnoreCase(decision.action())) {
-                    updateMemory(userId, candidate, decision.mergedContent(), topMatch, currentMessage.getId());
+                    addUpdateOp(ops, userId, candidate, decision.mergedContent(),
+                            currentMessage.getId(), topMatch);
                 } else if ("INSERT".equalsIgnoreCase(decision.action())) {
-                    insertMemory(userId, candidate, decision.mergedContent(), currentMessage.getId());
+                    ops.add(LongMemoryOp.insert(userId, candidate.memoryKey(), decision.mergedContent(),
+                            currentMessage.getId()));
                 } else {
                     throw new IllegalStateException("大模型返回了不支持的长期记忆操作: " + decision.action());
                 }
             } else {
-                insertMemory(userId, candidate, candidate.content(), currentMessage.getId());
+                ops.add(LongMemoryOp.insert(userId, candidate.memoryKey(), candidate.content(),
+                        currentMessage.getId()));
             }
         }
+        return ops;
+    }
 
+    private void addUpdateOp(
+            List<LongMemoryOp> ops,
+            Long userId,
+            MemoryCandidate candidate,
+            JsonNode content,
+            Long sourceMessageId,
+            Document topMatch
+    ) {
+        String memoryId = metadataAsString(topMatch, "longMemoryId");
+        Integer oldVersion = metadataAsInteger(topMatch, "version");
+        if (memoryId == null || memoryId.isBlank() || oldVersion == null) {
+            throw new IllegalStateException("ES 长期记忆缺少 longMemoryId 或 version 元数据");
+        }
+        ops.add(LongMemoryOp.update(userId, candidate.memoryKey(), content, sourceMessageId,
+                memoryId, oldVersion, topMatch));
+    }
+
+    private void writeLongMemoryVectors(List<LongMemoryOp> ops) {
+        for (LongMemoryOp op : ops) {
+            if (op.kind == LongMemoryOp.Kind.INSERT) {
+                vectorStore.add(List.of(toActiveDocument(
+                        op.memoryId,
+                        op.userId,
+                        op.memoryKey,
+                        op.content,
+                        1,
+                        op.sourceMessageId
+                )));
+                logger.info("新增长期记忆完成，userId={}，memoryId={}，memoryKey={}",
+                        op.userId, op.memoryId, op.memoryKey);
+            } else {
+                Map<String, Object> deletedMetadata = new HashMap<>(op.topMatch.getMetadata());
+                deletedMetadata.put("status", MEMORY_STATUS_DELETE);
+                Document deletedDocument = new Document(
+                        op.topMatch.getId(),
+                        op.topMatch.getText(),
+                        deletedMetadata
+                );
+                Document activeDocument = toActiveDocument(
+                        op.memoryId,
+                        op.userId,
+                        op.memoryKey,
+                        op.content,
+                        op.newVersion,
+                        op.sourceMessageId
+                );
+                vectorStore.add(List.of(deletedDocument));
+                vectorStore.add(List.of(activeDocument));
+                logger.info("更新长期记忆完成，userId={}，memoryId={}，memoryKey={}，version={}",
+                        op.userId, op.memoryId, op.memoryKey, op.newVersion);
+            }
+        }
     }
 
     private MemoryMergeDecision decideMemoryMerge(
@@ -1166,115 +1220,8 @@ public class GetLongMemory implements RocketMQListener<MemoryUpdateMessage> {
         }
     }
 
-    private void insertMemory(
-            Long userId,
-            MemoryCandidate candidate,
-            JsonNode content,
-            Long sourceMessageId
-    ) {
-        Long memoryId = transactionTemplate.execute(status -> {
-            KeyHolder keyHolder = new GeneratedKeyHolder();
-            int inserted = jdbcTemplate.update(connection -> {
-                PreparedStatement statement = connection.prepareStatement(
-                        """
-                        insert into long_memory
-                            (user_id, memory_key, content, status, version, source_message_id)
-                        values (?, ?, ?, ?, ?, ?)
-                        """,
-                        Statement.RETURN_GENERATED_KEYS
-                );
-                statement.setLong(1, userId);
-                statement.setString(2, candidate.memoryKey());
-                statement.setString(3, content.toString());
-                statement.setString(4, MEMORY_STATUS_ACTIVE);
-                statement.setInt(5, 1);
-                statement.setObject(6, sourceMessageId);
-                return statement;
-            }, keyHolder);
-            Number generatedId = keyHolder.getKey();
-            if (inserted != 1 || generatedId == null) {
-                throw new IllegalStateException("插入长期记忆失败");
-            }
-            return generatedId.longValue();
-        });
-        if (memoryId == null) {
-            throw new IllegalStateException("数据库事务未返回新增长期记忆 ID");
-        }
-
-        vectorStore.add(List.of(toActiveDocument(
-                memoryId,
-                userId,
-                candidate.memoryKey(),
-                content,
-                1,
-                sourceMessageId
-        )));
-        logger.info("新增长期记忆完成，userId={}，memoryId={}，memoryKey={}",
-                userId, memoryId, candidate.memoryKey());
-    }
-
-    private void updateMemory(
-            Long userId,
-            MemoryCandidate candidate,
-            JsonNode content,
-            Document topMatch,
-            Long sourceMessageId
-    ) {
-        Long memoryId = metadataAsLong(topMatch, "longMemoryId");
-        Integer oldVersion = metadataAsInteger(topMatch, "version");
-        if (memoryId == null || oldVersion == null) {
-            throw new IllegalStateException("ES 长期记忆缺少 longMemoryId 或 version 元数据");
-        }
-
-        Integer newVersion = transactionTemplate.execute(status -> {
-            int updated = jdbcTemplate.update(
-                    """
-                    update long_memory
-                    set content = ?, source_message_id = ?, version = version + 1
-                    where id = ? and user_id = ? and version = ? and status = ?
-                    """,
-                    content.toString(),
-                    sourceMessageId,
-                    memoryId,
-                    userId,
-                    oldVersion,
-                    MEMORY_STATUS_ACTIVE
-            );
-            if (updated != 1) {
-                throw new IllegalStateException(
-                        "长期记忆已被并发修改或不存在，memoryId=" + memoryId + "，version=" + oldVersion
-                );
-            }
-            return oldVersion + 1;
-        });
-        if (newVersion == null) {
-            throw new IllegalStateException("数据库事务未返回长期记忆新版本");
-        }
-
-        Map<String, Object> deletedMetadata = new HashMap<>(topMatch.getMetadata());
-        deletedMetadata.put("status", MEMORY_STATUS_DELETE);
-        Document deletedDocument = new Document(
-                topMatch.getId(),
-                topMatch.getText(),
-                deletedMetadata
-        );
-        Document activeDocument = toActiveDocument(
-                memoryId,
-                userId,
-                candidate.memoryKey(),
-                content,
-                newVersion,
-                sourceMessageId
-        );
-        vectorStore.add(List.of(deletedDocument));
-        vectorStore.add(List.of(activeDocument));
-
-        logger.info("更新长期记忆完成，userId={}，memoryId={}，memoryKey={}，version={}",
-                userId, memoryId, candidate.memoryKey(), newVersion);
-    }
-
     private Document toActiveDocument(
-            Long memoryId,
+            String memoryId,
             Long userId,
             String memoryKey,
             JsonNode content,
@@ -1312,6 +1259,11 @@ public class GetLongMemory implements RocketMQListener<MemoryUpdateMessage> {
         }
     }
 
+    private String metadataAsString(Document document, String key) {
+        Object value = document.getMetadata().get(key);
+        return value == null ? null : value.toString();
+    }
+
     private Integer metadataAsInteger(Document document, String key) {
         Long value = metadataAsLong(document, key);
         return value == null ? null : value.intValue();
@@ -1340,5 +1292,64 @@ public class GetLongMemory implements RocketMQListener<MemoryUpdateMessage> {
                 && "system".equalsIgnoreCase(message.getRole())
                 && message.getContent() != null
                 && message.getContent().startsWith(SUMMARY_PREFIX);
+    }
+
+    private static final class LongMemoryOp {
+        private enum Kind { INSERT, UPDATE }
+
+        private final Kind kind;
+        private final Long userId;
+        private final String memoryKey;
+        private final JsonNode content;
+        private final Long sourceMessageId;
+        private final String memoryId;
+        private final Integer oldVersion;
+        private final Integer newVersion;
+        private final Document topMatch;
+
+        private LongMemoryOp(
+                Kind kind,
+                Long userId,
+                String memoryKey,
+                JsonNode content,
+                Long sourceMessageId,
+                String memoryId,
+                Integer oldVersion,
+                Integer newVersion,
+                Document topMatch
+        ) {
+            this.kind = kind;
+            this.userId = userId;
+            this.memoryKey = memoryKey;
+            this.content = content;
+            this.sourceMessageId = sourceMessageId;
+            this.memoryId = memoryId;
+            this.oldVersion = oldVersion;
+            this.newVersion = newVersion;
+            this.topMatch = topMatch;
+        }
+
+        private static LongMemoryOp insert(
+                Long userId,
+                String memoryKey,
+                JsonNode content,
+                Long sourceMessageId
+        ) {
+            return new LongMemoryOp(Kind.INSERT, userId, memoryKey, content, sourceMessageId,
+                    UUID.randomUUID().toString(), null, null, null);
+        }
+
+        private static LongMemoryOp update(
+                Long userId,
+                String memoryKey,
+                JsonNode content,
+                Long sourceMessageId,
+                String memoryId,
+                Integer oldVersion,
+                Document topMatch
+        ) {
+            return new LongMemoryOp(Kind.UPDATE, userId, memoryKey, content, sourceMessageId,
+                    memoryId, oldVersion, oldVersion + 1, topMatch);
+        }
     }
 }

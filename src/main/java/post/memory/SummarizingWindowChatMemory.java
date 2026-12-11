@@ -63,29 +63,83 @@ public final class SummarizingWindowChatMemory {
                     this.chatMemoryRepository.loadConversation(conversationId);
             List<StoredMessage> window = new ArrayList<>(state.messages());
             window.addAll(this.chatMemoryRepository.append(conversationId, messages));
-
-            if (window.size() <= this.maxMessages) {
-                return;
-            }
-
-            int overflow = window.size() - this.maxMessages;
-            List<Message> evictedMessages = window.subList(0, overflow).stream()
-                    .map(StoredMessage::message)
-                    .toList();
-            String newSummary = this.summaryGenerator.summarize(
-                    state.summary(),
-                    evictedMessages
-            );
-            if (!StringUtils.hasText(newSummary)) {
-                throw new IllegalStateException("summaryGenerator returned an empty summary");
-            }
-
-            this.chatMemoryRepository.updateSummary(
-                    conversationId,
-                    newSummary.trim(),
-                    window.get(overflow - 1).id()
-            );
+            compactWindow(conversationId, state.summary(), window);
         }
+    }
+
+    /**
+     * 仅追加原始消息，不调用摘要模型。调用方可将追加与任务、Outbox 写入置于同一事务。
+     */
+    public List<StoredMessage> appendOnly(String conversationId, List<Message> messages) {
+        Assert.hasText(conversationId, "conversationId cannot be null or empty");
+        Assert.notNull(messages, "messages cannot be null");
+        Assert.noNullElements(messages, "messages cannot contain null elements");
+
+        // 入口可能已持有 chat 行锁；这里不能等待摘要锁，避免与摘要更新的行锁顺序相反。
+        return this.chatMemoryRepository.append(conversationId, messages);
+    }
+
+    /**
+     * 为已持久化的消息维护滚动摘要，不再次插入用户问题或助手回答。
+     */
+    public void compact(String conversationId) {
+        Assert.hasText(conversationId, "conversationId cannot be null or empty");
+        synchronized (lockFor(conversationId)) {
+            ConversationState state = this.chatMemoryRepository.loadConversation(conversationId);
+            PendingSummary pending = summarize(state.summary(), state.messages());
+            if (pending != null) {
+                applySummary(conversationId, pending.summary(), pending.lastMessageId());
+            }
+        }
+    }
+
+    /**
+     * 计算本轮需要落库的滚动摘要；窗口未溢出时返回 null。仅计算，不写库。
+     */
+    public PendingSummary computeSummary(String conversationId) {
+        Assert.hasText(conversationId, "conversationId cannot be null or empty");
+        synchronized (lockFor(conversationId)) {
+            ConversationState state = this.chatMemoryRepository.loadConversation(conversationId);
+            return summarize(state.summary(), state.messages());
+        }
+    }
+
+    /**
+     * 将已经计算好的摘要写入 chat 表。调用方可把该 SQL 与其他 SQL 放在同一数据库事务中。
+     */
+    public void applySummary(String conversationId, String summary, long lastMessageId) {
+        this.chatMemoryRepository.updateSummary(conversationId, summary, lastMessageId);
+    }
+
+    public record PendingSummary(String summary, long lastMessageId) {
+    }
+
+    private void compactWindow(
+            String conversationId,
+            String previousSummary,
+            List<StoredMessage> window
+    ) {
+        PendingSummary pending = summarize(previousSummary, window);
+        if (pending != null) {
+            applySummary(conversationId, pending.summary(), pending.lastMessageId());
+        }
+    }
+
+    private PendingSummary summarize(String previousSummary, List<StoredMessage> window) {
+        if (window.size() <= this.maxMessages) {
+            return null;
+        }
+
+        int overflow = window.size() - this.maxMessages;
+        List<Message> evictedMessages = window.subList(0, overflow).stream()
+                .map(StoredMessage::message)
+                .toList();
+        String newSummary = this.summaryGenerator.summarize(previousSummary, evictedMessages);
+        if (!StringUtils.hasText(newSummary)) {
+            throw new IllegalStateException("summaryGenerator returned an empty summary");
+        }
+
+        return new PendingSummary(newSummary.trim(), window.get(overflow - 1).id());
     }
 
     public List<Message> get(String conversationId) {

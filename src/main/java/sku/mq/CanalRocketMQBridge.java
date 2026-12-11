@@ -19,14 +19,17 @@ import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 /**
- * 将 Canal 捕获的 outbox 行变更转发到 RocketMQ。
+ * 将 Canal 捕获的 outbox 行变更按事件类型转发到各自的 RocketMQ 主题。
  */
 @Component
 public class CanalRocketMQBridge implements SmartLifecycle {
 
     private static final Logger LOGGER =
             LoggerFactory.getLogger(CanalRocketMQBridge.class);
-    private static final String ROCKETMQ_TOPIC = "canal_outbox";
+    private static final String CHAT_TOPIC = "chat_tasks";
+    private static final String CHAT_EVENT_TYPE = "ChatTask";
+    private static final String MEMORY_TOPIC = "get_long_memory";
+    private static final String MEMORY_EVENT_TYPE = "MemoryUpdateMessage";
 
     private final RocketMQTemplate rocketMQTemplate;
     private final String host;
@@ -156,10 +159,9 @@ public class CanalRocketMQBridge implements SmartLifecycle {
                     == CanalEntry.EntryType.TRANSACTIONEND) {
                 continue;
             }
+            String table = entry.getHeader().getTableName();
             if (entry.getEntryType() != CanalEntry.EntryType.ROWDATA
-                    || !"outbox".equalsIgnoreCase(
-                    entry.getHeader().getTableName()
-            )) {
+                    || !"outbox".equalsIgnoreCase(table)) {
                 continue;
             }
 
@@ -178,29 +180,28 @@ public class CanalRocketMQBridge implements SmartLifecycle {
 
             for (CanalEntry.RowData rowData : change.getRowDatasList()) {
                 Outbox outbox = toOutbox(rowData);
-                SendResult result = rocketMQTemplate.syncSend(
-                        ROCKETMQ_TOPIC,
-                        outbox
-                );
-                if (result == null
-                        || result.getSendStatus() != SendStatus.SEND_OK) {
-                    throw new IllegalStateException(
-                            "RocketMQ did not confirm outbox event "
-                                    + outbox.getEventId()
+                if (CHAT_EVENT_TYPE.equals(outbox.getEventType())) {
+                    // 问答消费者直接接收 ChatTask JSON。
+                    SendResult result = rocketMQTemplate.syncSend(
+                            CHAT_TOPIC, outbox.getPayload()
                     );
+                    requireSendSuccess(result, String.valueOf(outbox.getEventId()));
+                    continue;
+                }
+
+                if (MEMORY_EVENT_TYPE.equals(outbox.getEventType())) {
+                    // 记忆消费者直接接收 MemoryUpdateMessage JSON。
+                    SendResult result = rocketMQTemplate.syncSend(
+                            MEMORY_TOPIC, outbox.getPayload()
+                    );
+                    requireSendSuccess(result, String.valueOf(outbox.getEventId()));
                 }
             }
         }
     }
 
     private Outbox toOutbox(CanalEntry.RowData rowData) {
-        Map<String, String> values = new HashMap<>();
-        for (CanalEntry.Column column : rowData.getAfterColumnsList()) {
-            values.put(
-                    column.getName().toLowerCase(),
-                    column.getIsNull() ? null : column.getValue()
-            );
-        }
+        Map<String, String> values = columnValues(rowData);
 
         Outbox outbox = new Outbox();
         outbox.setEventId(Long.valueOf(required(values, "event_id")));
@@ -211,6 +212,26 @@ public class CanalRocketMQBridge implements SmartLifecycle {
         );
         outbox.setEventType(required(values, "event_type"));
         return outbox;
+    }
+
+    private Map<String, String> columnValues(CanalEntry.RowData rowData) {
+        Map<String, String> values = new HashMap<>();
+        for (CanalEntry.Column column : rowData.getAfterColumnsList()) {
+            values.put(
+                    column.getName().toLowerCase(),
+                    column.getIsNull() ? null : column.getValue()
+            );
+        }
+
+        return values;
+    }
+
+    private void requireSendSuccess(SendResult result, String eventId) {
+        if (result == null || result.getSendStatus() != SendStatus.SEND_OK) {
+            throw new IllegalStateException(
+                    "RocketMQ did not confirm outbox event " + eventId
+            );
+        }
     }
 
     private String required(Map<String, String> values, String column) {

@@ -2,7 +2,7 @@ package sku.service;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import org.springframework.beans.factory.annotation.Value;
+import common.id.EventIdGenerator;
 import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -22,31 +22,21 @@ public class SkuServiceImpl implements SkuService {
             LoggerFactory.getLogger(SkuServiceImpl.class);
     private static final String COUNTER_EVENT_TYPE =
             CounterEvent.class.getSimpleName();
-    private static final long SNOWFLAKE_EPOCH = 1735689600000L;
-    private static final long SEQUENCE_MASK = 0xFFFL;
-    private static final int WORKER_ID_SHIFT = 12;
-    private static final int TIMESTAMP_SHIFT = 22;
     private final JdbcTemplate jdbcTemplate;
     private final ObjectMapper objectMapper;
     private final OrderReservationStore reservations;
-    private final long workerId;
-
-    private long lastTimestamp = -1L;
-    private long sequence;
+    private final EventIdGenerator eventIdGenerator;
 
     public SkuServiceImpl(
             JdbcTemplate jdbcTemplate,
             ObjectMapper objectMapper,
             OrderReservationStore reservations,
-            @Value("${sku.id.worker-id:0}") long workerId
+            EventIdGenerator eventIdGenerator
     ) {
-        if (workerId < 0 || workerId > 1023) {
-            throw new IllegalArgumentException("SKU worker id must be between 0 and 1023");
-        }
         this.jdbcTemplate = jdbcTemplate;
         this.objectMapper = objectMapper;
         this.reservations = reservations;
-        this.workerId = workerId;
+        this.eventIdGenerator = eventIdGenerator;
     }
 
     @Override
@@ -90,7 +80,7 @@ public class SkuServiceImpl implements SkuService {
                 return false;
             }
 
-            long eventId = nextEventId();
+            long eventId = eventIdGenerator.nextId();
             CounterEvent event = new CounterEvent();
             event.sid = skuId;
             event.metric = "fav";
@@ -127,34 +117,6 @@ public class SkuServiceImpl implements SkuService {
         return false;
     }
 
-    private synchronized long nextEventId() {
-        long timestamp = System.currentTimeMillis();
-        if (timestamp < lastTimestamp) {
-            throw new IllegalStateException("System clock moved backwards");
-        }
-
-        if (timestamp == lastTimestamp) {
-            sequence = (sequence + 1) & SEQUENCE_MASK;
-            if (sequence == 0) {
-                timestamp = waitUntilNextMillis(lastTimestamp);
-            }
-        } else {
-            sequence = 0;
-        }
-
-        lastTimestamp = timestamp;
-        return ((timestamp - SNOWFLAKE_EPOCH) << TIMESTAMP_SHIFT)
-                | (workerId << WORKER_ID_SHIFT)
-                | sequence;
-    }
-
-    private long waitUntilNextMillis(long timestamp) {
-        long current;
-        do {
-            current = System.currentTimeMillis();
-        } while (current <= timestamp);
-        return current;
-    }
     /**
      * Returns the accepted reservation ID, not a guarantee that MySQL has committed.
      * The Redis script records the order event before this method returns; the
@@ -166,7 +128,7 @@ public class SkuServiceImpl implements SkuService {
             return null;
         }
 
-        long orderId = nextEventId();
+        long orderId = eventIdGenerator.nextId();
         return reservations.reserve(new Order(orderId, skuId, userId));
     }
 }
